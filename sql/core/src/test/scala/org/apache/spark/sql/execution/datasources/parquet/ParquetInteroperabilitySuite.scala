@@ -20,9 +20,9 @@ package org.apache.spark.sql.execution.datasources.parquet
 import java.io.File
 import java.time.ZoneOffset
 
-import org.apache.hadoop.fs.{Path, PathFilter}
-import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
-import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.column.statistics.BinaryStatistics
+import org.apache.parquet.schema.ColumnOrder
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
 import org.apache.spark.SparkException
@@ -234,16 +234,40 @@ class ParquetInteroperabilitySuite extends ParquetCompatibilityTest with SharedS
       import testImplicits._
       // match the column names of the file from impala
       val df = spark.createDataset(ts).toDF().repartition(1).withColumnRenamed("value", "ts")
-      df.write.parquet(tableDir.getAbsolutePath)
-      Utils.copyFile(new File(impalaPath), new File(tableDir, "part-00001.parq"))
+      withSQLConf(SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key ->
+          SQLConf.ParquetOutputTimestampType.INT96.toString) {
+        df.write.parquet(tableDir.getAbsolutePath)
+      }
+      val impalaPart = new File(tableDir, "part-00001.parq")
+      Utils.copyFile(new File(impalaPath), impalaPart)
+
+      // Only the Spark file declares chronological INT96 order. The legacy Impala file
+      // has no defined order, so its bounds cannot be used for filtering.
+      val footers = readAllFootersWithoutSummaryFiles(
+        new Path(tableDir.toURI), spark.sessionState.newHadoopConf())
+      assert(footers.size == 2)
+      footers.foreach { footer =>
+        val metadata = footer.getParquetMetadata
+        assert(metadata.getFileMetaData.getSchema.getColumns.size == 1)
+        val column = metadata.getBlocks.get(0).getColumns.get(0)
+        assert(column.getPrimitiveType.getPrimitiveTypeName == PrimitiveTypeName.INT96)
+        val stats = column.getStatistics.asInstanceOf[BinaryStatistics]
+        if (footer.getFile.getName == impalaPart.getName) {
+          assert(column.getPrimitiveType.columnOrder() == ColumnOrder.undefined())
+          assert(!stats.hasNonNullValue)
+        } else {
+          assert(column.getPrimitiveType.columnOrder() == ColumnOrder.int96TimestampOrder())
+          assert(stats.hasNonNullValue)
+          val micros = ts.map(DateTimeUtils.fromJavaTimestamp(_))
+          assert(ParquetRowConverter.binaryToSQLTimestamp(stats.genericGetMin()) == micros.min)
+          assert(ParquetRowConverter.binaryToSQLTimestamp(stats.genericGetMax()) == micros.max)
+        }
+      }
 
       Seq(false, true).foreach { int96TimestampConversion =>
         withAllParquetReaders {
           withSQLConf(
-              (SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key,
-                SQLConf.ParquetOutputTimestampType.INT96.toString),
-              (SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION.key, int96TimestampConversion.toString())
-          ) {
+              SQLConf.PARQUET_INT96_TIMESTAMP_CONVERSION.key -> int96TimestampConversion.toString) {
             val readBack = spark.read.parquet(tableDir.getAbsolutePath).collect()
             assert(readBack.length === 6)
             // if we apply the conversion, we'll get the "right" values, as saved by impala in the
@@ -265,42 +289,6 @@ class ParquetInteroperabilitySuite extends ParquetCompatibilityTest with SharedS
               s"int96TimestampConversion = $int96TimestampConversion; " +
               s"vectorized = ${SQLConf.get.parquetVectorizedReaderEnabled}") {
               assert(fullExpectations === actual)
-
-              // Now test that the behavior is still correct even with a filter which could get
-              // pushed down into parquet.  We don't need extra handling for pushed down
-              // predicates because (a) in ParquetFilters, we ignore TimestampType and (b) parquet
-              // does not read statistics from int96 fields, as they are unsigned.  See
-              // scalastyle:off line.size.limit
-              // https://github.com/apache/parquet-java/blob/2fd62ee4d524c270764e9b91dca72e5cf1a005b7/parquet-hadoop/src/main/java/org/apache/parquet/format/converter/ParquetMetadataConverter.java#L419
-              // https://github.com/apache/parquet-java/blob/2fd62ee4d524c270764e9b91dca72e5cf1a005b7/parquet-hadoop/src/main/java/org/apache/parquet/format/converter/ParquetMetadataConverter.java#L348
-              // scalastyle:on line.size.limit
-              //
-              // Just to be defensive in case anything ever changes in parquet, this test checks
-              // the assumption on column stats, and also the end-to-end behavior.
-
-              val hadoopConf = spark.sessionState.newHadoopConf()
-              val fs = new Path(tableDir.getAbsolutePath).getFileSystem(hadoopConf)
-              val parts = fs.listStatus(new Path(tableDir.getAbsolutePath), new PathFilter {
-                override def accept(path: Path): Boolean = !path.getName.startsWith("_")
-              })
-              // grab the meta data from the parquet file.  The next section of asserts just make
-              // sure the test is configured correctly.
-              assert(parts.size == 2)
-              parts.foreach { part =>
-                val oneFooter = ParquetFooterReader.readFooter(
-                  HadoopInputFile.fromStatus(part, hadoopConf), NO_FILTER)
-                assert(oneFooter.getFileMetaData.getSchema.getColumns.size === 1)
-                val typeName = oneFooter
-                  .getFileMetaData.getSchema.getColumns.get(0).getPrimitiveType.getPrimitiveTypeName
-                assert(typeName === PrimitiveTypeName.INT96)
-                val oneBlockMeta = oneFooter.getBlocks().get(0)
-                val oneBlockColumnMeta = oneBlockMeta.getColumns().get(0)
-                // This is the important assert.  Column stats are written, but they are ignored
-                // when the data is read back as mentioned above, b/c int96 is unsigned.  This
-                // assert makes sure this holds even if we change parquet versions (if e.g. there
-                // were ever statistics even on unsigned columns).
-                assert(!oneBlockColumnMeta.getStatistics.hasNonNullValue)
-              }
 
               // These queries should return the entire dataset with the conversion applied,
               // but if the predicates were applied to the raw values in parquet, they would
